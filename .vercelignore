@@ -1,0 +1,8 @@
+# Le déploiement Vercel n'a besoin que du serveur, du frontend compilé et des données.
+requirements.txt
+docs/
+tests/
+web/
+frontend/node_modules/
+frontend/src/
+.streamlit/

@@ -1,0 +1,7 @@
+# Dépendances du serveur seulement (la fonction Vercel est limitée en taille) :
+# pas de Streamlit, pandas, pyvis ni anthropic, inutiles à server.py.
+fastapi>=0.115
+networkx>=3.3
+scikit-learn>=1.5
+numpy>=2.0
+requests>=2.32
