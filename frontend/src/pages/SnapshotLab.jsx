@@ -127,6 +127,15 @@ export default function SnapshotLab() {
           </p>
         </section>
 
+        <section className={scene?.attack ? '' : 'pointer-events-none opacity-40'}>
+          <h2 className="mb-2 text-xs font-semibold uppercase tracking-wide text-kaspa">3 · Analyser</h2>
+          <ol className="space-y-1.5 text-xs text-muted">
+            <li><span className="text-white">Regarder</span> l'attaque se rejouer : dispersion, sommeil, réveil, puis argent sale.</li>
+            <li><span className="text-white">Cliquer</span> une adresse rouge ou violette : son détail et le rapport du copilote.</li>
+            <li><span className="text-white">Demander à Claude</span> une synthèse de l'alerte, puis exporter le pré-SAR.</li>
+          </ol>
+        </section>
+
         <section className="mt-auto">
           <h2 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted">Légende</h2>
           <div className="space-y-1.5 text-xs">
