@@ -1,0 +1,13 @@
+# Utilisé uniquement par le déploiement Vercel (voir vercel.json) : dépendances du serveur seules,
+# pour tenir dans la taille d'une fonction. L'environnement complet reste requirements.txt.
+[project]
+name = "silentdag"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115",
+  "networkx>=3.3",
+  "scikit-learn>=1.5",
+  "numpy>=2.0",
+  "requests>=2.32",
+]
