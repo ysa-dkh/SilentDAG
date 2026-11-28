@@ -299,7 +299,7 @@ export default function DagVisualizer({ nodes, edges, states, nowMs, selected, o
 // Temps réel : les blocs de chaîne entrent à droite et glissent vers la gauche
 // --------------------------------------------------------------------------- //
 
-export const STREAM_DELAY_MS = 16_000 // retard d'affichage : absorbe l'indexation de l'API et l'intervalle de lecture
+export const STREAM_DELAY_MS = 28_000 // retard d'affichage : absorbe l'indexation de l'API et l'intervalle de lecture
 const SPEED = 110 // pixels par seconde
 const RIGHT_PAD = 70
 const BLOCK = 20
@@ -310,7 +310,7 @@ const LANES = [0, -1, 1, -2, 2] // rangées de blocs : comme dans un DAG, les bl
 const LANE_H = 28
 const MAX_LINK_GAP_MS = 3000
 
-export function DagStream({ bufferRef, clockOffsetRef, onSelect }) {
+export function DagStream({ bufferRef, clockOffsetRef, delayRef, frozenNowRef, onSelect }) {
   const canvasRef = useRef(null)
   const hitsRef = useRef([])
   const [tip, setTip] = useState(null)
@@ -326,7 +326,8 @@ export function DagStream({ bufferRef, clockOffsetRef, onSelect }) {
       if (!W || !H) return
       ctx.fillStyle = COLORS.background
       ctx.fillRect(0, 0, W, H)
-      const viewNow = Date.now() + clockOffsetRef.current - STREAM_DELAY_MS
+      // En pause, l'écran reste figé sur l'instant où l'on a appuyé.
+      const viewNow = frozenNowRef?.current ?? Date.now() + clockOffsetRef.current - (delayRef?.current ?? STREAM_DELAY_MS)
       const mid = H / 2
       const hits = []
       let previous = null
@@ -430,7 +431,7 @@ export function DagStream({ bufferRef, clockOffsetRef, onSelect }) {
       canvas.removeEventListener('click', onClick)
       canvas.removeEventListener('mouseleave', onLeave)
     }
-  }, [bufferRef, clockOffsetRef])
+  }, [bufferRef, clockOffsetRef, frozenNowRef])
 
   return (
     <div className="relative h-full w-full">

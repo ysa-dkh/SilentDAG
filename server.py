@@ -17,12 +17,14 @@ from pydantic import BaseModel, Field
 import kaspa_ingestor as ingestor
 import scene
 from contracts import SOMPI_PER_KAS, validate_analysis
-from copilot_explainer import build_sar, explain_cluster
+from copilot_explainer import build_sar, explain_cluster, sar_to_markdown
 from live_monitor import LiveMonitor
 from sleep_detector import analyze
 
 FRONTEND_DIST = Path(__file__).resolve().parent / "frontend" / "dist"
 MAX_NODE_TXS = 12
+SIMULATION_NOTICE = ("SIMULATION : cellule de démonstration injectée par le moniteur. "
+                     "Ce document ne décrit pas une activité réelle.")
 
 app = FastAPI(title="SilentDAG API")
 
@@ -159,15 +161,46 @@ def _monitor(network: str) -> LiveMonitor:
 
 
 @app.get("/api/live/poll")
-def live_poll(network: str = "testnet-10") -> dict:
-    """Nouveaux blocs depuis le dernier appel, télémétrie, alertes et cellules surveillées."""
-    return _monitor(network).poll()
+def live_poll(network: str = "testnet-10", after: int | None = None) -> dict:
+    """Blocs récents (ceux après le n° `after`), télémétrie, alertes et cellules surveillées.
+
+    Sans effet de bord pour l'appelant : plusieurs écrans, ou un écran rechargé, voient la même chose.
+    L'API Kaspa n'est interrogée qu'une fois toutes les 3 s, quel que soit le nombre d'appels.
+    """
+    return _monitor(network).poll(after=after)
 
 
 @app.post("/api/live/simulate")
 def live_simulate(network: str = "testnet-10") -> dict:
-    """Insère une cellule de démonstration dans le flux (capturée il y a 45 min, réveil dans 8 s)."""
+    """Insère une cellule de démonstration dans le flux (capturée il y a 45 min, réveil à l'écran dans 6 s)."""
     return _monitor(network).simulate_attack()
+
+
+@app.get("/api/live/cell")
+def live_cell(source: str, network: str = "testnet-10", as_of: int | None = None) -> dict:
+    """Compte rendu d'une cellule surveillée : constat du moteur, chronologie, rapport du copilote, pré-SAR.
+
+    `as_of` : instant affiché par l'écran (par défaut, l'horloge retardée du moniteur). Le compte rendu
+    décrit la cellule à cet instant, pas en avance sur les blocs qui défilent.
+
+    Pour une cellule de démonstration, le pré-SAR et sa version Markdown portent un avertissement
+    explicite : un export ne doit jamais pouvoir passer pour le signalement d'une activité réelle.
+    """
+    report = _monitor(network).cell_report(source, as_of)
+    if report is None:
+        raise HTTPException(404, "cellule inconnue ou oubliée")
+    cluster = report["cluster"]
+    sar = build_sar(cluster)
+    markdown = sar_to_markdown(sar)
+    if report["simulated"]:
+        sar = {"simulation_notice": SIMULATION_NOTICE, **sar}
+        markdown = f"> **{SIMULATION_NOTICE}**\n\n{markdown}"
+    return {
+        **report,
+        "report": explain_cluster(cluster, use_llm=False),   # gabarit déterministe : mêmes chiffres que le moteur
+        "sar": sar,
+        "sar_markdown": markdown,
+    }
 
 
 @app.get("/api/live/alerts")

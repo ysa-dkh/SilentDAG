@@ -11,6 +11,8 @@ export const COLORS = {
   CRITICAL: '#EF4444',
   TAINTED: '#A855F7',
   CLEARED: '#4A7096',
+  FANOUT_DETECTED: '#FACC15', // statut de cluster du moteur : même jaune que SUSPECT
+  CAPTURE: '#49EACB', // événement « dispersion capturée » d'une chronologie
 }
 
 export const STATUS_LABELS = {

@@ -124,26 +124,103 @@ def test_unknown_network_is_rejected():
     raise AssertionError("un réseau inconnu doit lever ValueError")
 
 
-def test_recent_transactions_read_every_slice_up_to_the_tip():
-    calls = []
-    real_get, real_slice = ki._get, ki._fetch_chain_slice
-    ki._get = lambda path, **_: {"blueScore": "1250"}
-    ki._fetch_chain_slice = lambda start: calls.append(start) or []
+def _fake_chain(tip: int, pages: dict[int, list[dict]] | None = None):
+    """Remplace les deux appels réseau de `read_chain` ; renvoie la liste des pages demandées."""
+    asked: list[int] = []
+    real = ki._chain_tip, ki._fetch_chain_page
+    ki._chain_tip = lambda base=None, patient=True: tip
+    ki._fetch_chain_page = lambda start, base=None, patient=True: asked.append(start) or (pages or {}).get(start, [])
+    return asked, real
+
+
+def _chain_block(blue_score: int, time_ms: int, tx_ids: tuple[str, ...] = ()) -> dict:
+    tx = lambda tx_id: {"transaction_id": tx_id, "is_accepted": True,
+                        "inputs": [{"previous_outpoint_address": "kaspatest:qa", "previous_outpoint_amount": 500}],
+                        "outputs": [{"script_public_key_address": "kaspatest:qb", "amount": 400}]}
+    return {"hash": f"block-{blue_score}", "timestamp": str(time_ms), "daa_score": str(blue_score + 7),
+            "blue_score": str(blue_score), "transactions": [tx(i) for i in tx_ids]}
+
+
+def test_read_chain_reads_each_complete_page_once():
+    """Temps réel : seules les pages terminées et indexées sont lues, et jamais deux fois."""
+    asked, real = _fake_chain(tip=1_555)
     try:
-        txs, tip = ki.fetch_recent_transactions("testnet-10", since_blue_score=None, window_blocks=600)
+        first = ki.read_chain("testnet-10")  # la pointe est à 1555 : lisible jusqu'à 1400 (marge d'indexation)
+        assert asked == [1100, 1200, 1300] and first["cursor"] == 1400 and first["tip"] == 1_555
+        asked.clear()
+        assert ki.read_chain("testnet-10", first["cursor"])["cursor"] == 1400 and asked == []  # rien de neuf : aucune requête
+        ki._chain_tip = lambda base=None, patient=True: 1_625
+        assert ki.read_chain("testnet-10", 1400)["cursor"] == 1500 and asked == [1400]  # une page de plus, une requête
+        ki._chain_tip = lambda base=None, patient=True: 9_000
+        ki.read_chain("testnet-10", 1500)
+        assert asked[1] == 9_000 - 120 - 80 - 1200  # longue coupure : on ne rattrape que les 2 dernières minutes
     finally:
-        ki._get, ki._fetch_chain_slice = real_get, real_slice
-    assert tip == 1250 and txs == []
-    assert sorted(calls) == [600, 700, 800, 900, 1000, 1100, 1200]  # aucune tranche sautée
-    calls.clear()
-    ki._get = lambda path, **_: {"blueScore": "1290"}
-    ki._fetch_chain_slice = lambda start: calls.append(start) or []
+        ki._chain_tip, ki._fetch_chain_page = real
+
+
+def test_read_chain_returns_blocks_and_their_transactions():
+    pages = {1300: [_chain_block(1310, 5_000, ("t1", "t2")), _chain_block(1305, 4_000)]}
+    asked, real = _fake_chain(tip=1_530, pages=pages)
     try:
-        ki.fetch_recent_transactions("testnet-10", since_blue_score=1250)
+        chain = ki.read_chain("testnet-10", 1300)
+        txs, cursor = ki.fetch_recent_transactions("testnet-10", 1300)
     finally:
-        ki._get, ki._fetch_chain_slice = real_get, real_slice
-    assert sorted(calls) == [1000, 1100, 1200]  # relit la marge : les blocs indexés en retard ne sont pas perdus
-    assert ki.API_BASE == "https://api.kaspa.org"  # l'API mainnet est rétablie après l'appel
+        ki._chain_tip, ki._fetch_chain_page = real
+    assert [(b["hash"], b["time_ms"], b["tx_count"]) for b in chain["blocks"]] == [("block-1305", 4_000, 0), ("block-1310", 5_000, 2)]
+    assert [tx["tx_id"] for tx in chain["transactions"]] == ["t1", "t2"] and chain["transactions"][0]["block_hash"] == "block-1310"
+    validate_transactions(chain["transactions"])
+    assert [tx["tx_id"] for tx in txs] == ["t1", "t2"] and cursor == 1400
+    try:
+        ki.read_chain("ethereum")
+    except ValueError:
+        return
+    raise AssertionError("un réseau inconnu doit lever ValueError")
+
+
+def test_request_budget_follows_the_public_api_limits():
+    budget = ki._Budget(limit=3, window_s=100)
+    assert [budget.wait_s(now=t) for t in (0, 1, 2)] == [0.0, 0.0, 0.0]
+    assert budget.wait_s(now=10) == 90  # 3 requêtes en 100 s : la suivante attend que la plus ancienne sorte
+    assert budget.wait_s(now=100) == 0.0 and budget.wait_s(now=100.5) == 0.5
+    assert ki.HEAVY_REQUESTS_PER_WINDOW <= 50 and ki.RATE_WINDOW_S == 100  # limite annoncée : 50 par 100 s
+
+
+def test_realtime_calls_never_block_when_the_budget_is_spent():
+    real_budgets, real_send = ki._BUDGETS, ki._send
+    ki._BUDGETS = {"heavy": ki._Budget(limit=0), "light": ki._Budget(limit=5)}
+    try:
+        try:
+            ki._get("/virtual-chain", patient=False, blueScoreGte=0)
+        except ki.RateLimited as limited:
+            assert limited.retry_after_s >= 0
+        else:
+            raise AssertionError("budget épuisé : un appel temps réel doit lever RateLimited")
+
+        class TooMany:  # l'API répond 429 : même traitement, avec le délai qu'elle annonce
+            status_code, headers = 429, {"Retry-After": "7"}
+        ki._send = lambda url, params: TooMany()
+        try:
+            ki._get("/info/blockdag", patient=False)
+        except ki.RateLimited as limited:
+            assert limited.retry_after_s == 7
+        else:
+            raise AssertionError("HTTP 429 : un appel temps réel doit lever RateLimited")
+    finally:
+        ki._BUDGETS, ki._send = real_budgets, real_send
+
+
+def test_chain_tip_is_advanced_by_the_cache_age():
+    class Cached:
+        status_code, headers = 200, {"Age": "7"}
+        raise_for_status = lambda self: None
+        json = lambda self: {"blueScore": "1000"}
+    real = ki._send
+    ki._send = lambda url, params: Cached()
+    try:
+        assert ki._chain_tip(ki.TESTNET_API_BASE) == 1070  # réponse vieille de 7 s : la pointe a avancé d'autant
+    finally:
+        ki._send = real
+    assert ki.API_BASE == "https://api.kaspa.org" and ki._api_base("testnet-10") == ki.TESTNET_API_BASE
 
 
 if __name__ == "__main__":

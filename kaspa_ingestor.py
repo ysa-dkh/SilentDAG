@@ -27,29 +27,45 @@ import json
 import os
 import random
 import statistics
+import threading
 import time
-from collections import Counter
-from contextlib import contextmanager
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from contracts import BLOCK_INTERVAL_MS, SOMPI_PER_KAS, Transaction, outpoint, validate_transactions
 
 API_BASE = "https://api.kaspa.org"
 TESTNET_API_BASE = "https://api-tn10.kaspa.org"   # testnet-10 : cellule dormante réelle (scripts/testnet_cell.py)
+API_BASES = {"mainnet": API_BASE, "testnet-10": TESTNET_API_BASE}
 DATASET_ENV = "SILENTDAG_DATASET"                # chemin d'un jeu de données capturé à rejouer tel quel
+CONNECT_TIMEOUT_S = 5
 HTTP_TIMEOUT_S = 20
 MAX_HTTP_ATTEMPTS = 5
 PARALLEL_DOWNLOADS = 4
 CHAIN_SLICE_BLOCKS = 100             # taille maximale d'une page de /virtual-chain
+
+# Limites de l'API publique (communautaire, sans clé) : 50 requêtes par 100 s sur les endpoints
+# lourds, « souple » ailleurs, HTTP 429 en cas d'excès. On reste en dessous : ce budget est partagé
+# par tout ce qui tourne derrière la même adresse IP (app Streamlit, serveur, coéquipiers).
+RATE_WINDOW_S = 100
+HEAVY_REQUESTS_PER_WINDOW = 40       # /virtual-chain
+LIGHT_REQUESTS_PER_WINDOW = 120      # /info, /transactions
+
+# Lecture continue (temps réel) : une page n'est lue qu'une fois terminée ET indexée par l'API
+# (retard d'indexation mesuré : ~8 s), puis plus jamais. ~1 requête lourde toutes les 9 s.
+LIVE_SAFETY_BLOCKS = 120             # ~11 s derrière la pointe
+LIVE_BACKFILL_BLOCKS = 300           # au démarrage : la dernière demi-minute
+LIVE_MAX_CATCH_UP_BLOCKS = 1200      # après une coupure, on ne rattrape pas plus de ~2 min
 BLOCKS_PER_SECOND = 1000 // BLOCK_INTERVAL_MS
 SNAPSHOT_PATH = Path(__file__).resolve().parent / "data" / "live_snapshot.json"
 TESTNET_SNAPSHOT_PATH = SNAPSHOT_PATH.with_name("testnet_snapshot.json.gz")
 TESTNET_MAX_BLOCKS = 700    # le testnet porte ~40 fois plus de trafic que le mainnet : ~10 000 tx suffisent
 NETWORKS = ("mainnet", "testnet-10")
-RECENT_OVERLAP_BLOCKS = 200  # ~20 s : marge de relecture du flux temps réel (retard d'indexation de l'API)
 
 # Chronologie du scénario (ms)
 HIBERNATION_MS = 4 * 3_600_000      # le réveil a lieu 4 h après le fan-out
@@ -68,15 +84,107 @@ OFFLINE_DAA_SCORE = 604_000_000
 # 1. Flux réel : API REST Kaspa
 # --------------------------------------------------------------------------- #
 
-def _get(path: str, **params) -> dict | list:
-    """GET avec patience : l'API publique limite le débit (HTTP 429), on réessaie alors."""
+class RateLimited(requests.RequestException):
+    """L'API, ou notre propre budget, demande d'attendre `retry_after_s` avant le prochain appel."""
+
+    def __init__(self, retry_after_s: float):
+        super().__init__(f"API Kaspa limitée en débit : nouvel essai dans {retry_after_s:.0f} s")
+        self.retry_after_s = retry_after_s
+
+
+class _Budget:
+    """Au plus `limit` requêtes par fenêtre glissante de `window_s` secondes (sûr entre threads)."""
+
+    def __init__(self, limit: int, window_s: float = RATE_WINDOW_S):
+        self.limit, self.window_s = limit, window_s
+        self._calls: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def wait_s(self, now: float | None = None) -> float:
+        """0 si une requête peut partir maintenant (elle est alors comptée), sinon l'attente en secondes."""
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            while self._calls and now - self._calls[0] >= self.window_s:
+                self._calls.popleft()
+            if len(self._calls) < self.limit:
+                self._calls.append(now)
+                return 0.0
+            return self.window_s - (now - self._calls[0]) if self._calls else self.window_s
+
+
+_BUDGETS = {"heavy": _Budget(HEAVY_REQUESTS_PER_WINDOW), "light": _Budget(LIGHT_REQUESTS_PER_WINDOW)}
+
+
+class _IPv4Adapter(HTTPAdapter):
+    """Connexions en IPv4 uniquement.
+
+    Sur un réseau qui annonce l'IPv6 sans la router, chaque appel attend l'expiration de toutes les
+    adresses IPv6 du serveur avant d'essayer l'IPv4 : 25 s mesurées par requête, contre 0,3 s.
+    """
+
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs["source_address"] = ("0.0.0.0", 0)  # une adresse source IPv4 écarte les adresses IPv6
+        super().init_poolmanager(*args, **kwargs)
+
+
+def _session(adapter: HTTPAdapter) -> requests.Session:
+    session = requests.Session()  # connexions gardées ouvertes : pas de poignée de main TLS à chaque lecture
+    session.mount("https://", adapter)
+    return session
+
+
+# IPv4 d'abord ; le second essai laisse le système choisir (réseau en IPv6 seul).
+_SESSIONS = (_session(_IPv4Adapter(pool_maxsize=2 * PARALLEL_DOWNLOADS)),
+             _session(HTTPAdapter(pool_maxsize=2 * PARALLEL_DOWNLOADS)))
+
+
+def _send(url: str, params: dict) -> requests.Response:
+    for attempt, session in enumerate(_SESSIONS, 1):
+        try:
+            return session.get(url, params=params, timeout=(CONNECT_TIMEOUT_S, HTTP_TIMEOUT_S))
+        except requests.ConnectionError:
+            if attempt == len(_SESSIONS):
+                raise
+
+
+def _request(path: str, *, base: str | None = None, patient: bool = True, **params) -> requests.Response:
+    """GET sur l'API Kaspa, sans dépasser ses limites de débit.
+
+    `patient=True` (captures ponctuelles) : attend son tour, et réessaie après un HTTP 429.
+    `patient=False` (temps réel) : lève `RateLimited` tout de suite ; l'appelant garde son curseur
+    et reprendra au tour suivant, plutôt que de bloquer l'écran.
+    """
+    budget = _BUDGETS["heavy" if path.startswith("/virtual-chain") else "light"]
     for attempt in range(MAX_HTTP_ATTEMPTS):
-        response = requests.get(API_BASE + path, params=params, timeout=HTTP_TIMEOUT_S)
+        while wait := budget.wait_s():
+            if not patient:
+                raise RateLimited(wait)
+            time.sleep(wait)
+        response = _send((base or API_BASE) + path, params)
         if response.status_code != 429:
             break
-        time.sleep(float(response.headers.get("Retry-After", 1 + attempt)))
+        retry_after = float(response.headers.get("Retry-After", 2 * (attempt + 1)))
+        if not patient:
+            raise RateLimited(retry_after)
+        time.sleep(retry_after)
     response.raise_for_status()
-    return response.json()
+    return response
+
+
+def _get(path: str, *, base: str | None = None, patient: bool = True, **params) -> dict | list:
+    return _request(path, base=base, patient=patient, **params).json()
+
+
+def _chain_tip(base: str | None = None, patient: bool = True) -> int:
+    """Blue score de la pointe de la chaîne virtuelle, à l'instant présent.
+
+    Le CDN de l'API sert cette réponse depuis son cache pendant 8 s au plus, et dit depuis combien de
+    temps dans l'en-tête `Age`. On avance la valeur d'autant, à 10 blocs/s (un peu moins que le rythme
+    réel du blue score) : l'estimation reste prudente, sans traîner 8 s de retard inutile.
+    """
+    response = _request("/info/virtual-chain-blue-score", base=base, patient=patient)
+    age_s = min(max(float(response.headers.get("Age", 0)), 0.0), 10.0)
+    return int(response.json()["blueScore"]) + int(age_s * BLOCKS_PER_SECOND)
 
 
 def _to_contract(api_tx: dict, chain_block: dict) -> Transaction | None:
@@ -113,7 +221,16 @@ def _input(api_input: dict) -> dict:
     return spent
 
 
-def _fetch_chain_slice(blue_score_start: int) -> list[Transaction]:
+def _fetch_chain_page(blue_score_start: int, base: str | None = None, patient: bool = True) -> list[dict]:
+    """Blocs de chaîne bruts d'une page : blue scores [départ, départ + 100), soit ~9 s de réseau.
+
+    L'API exige un départ multiple de la taille de page.
+    """
+    return _get("/virtual-chain", base=base, patient=patient, blueScoreGte=blue_score_start,
+                limit=CHAIN_SLICE_BLOCKS, resolveInputs="true", includeCoinbase="false")
+
+
+def _fetch_chain_slice(blue_score_start: int, base: str | None = None) -> list[Transaction]:
     """Transactions acceptées dans une tranche de la chaîne virtuelle (~10 s de réseau).
 
     Dans un BlockDAG, plusieurs blocs sont minés en parallèle. GHOSTDAG en tire une
@@ -122,13 +239,16 @@ def _fetch_chain_slice(blue_score_start: int) -> list[Transaction]:
     `resolveInputs` joint à chaque entrée UTXO l'adresse et le montant qu'elle dépense :
     c'est ce qui nous donne les arêtes expéditeur -> destinataire du graphe.
     """
-    chain_blocks = _get("/virtual-chain", blueScoreGte=blue_score_start, limit=CHAIN_SLICE_BLOCKS,
-                        resolveInputs="true", includeCoinbase="false")
+    return _page_transactions(_fetch_chain_page(blue_score_start, base))
+
+
+def _page_transactions(chain_blocks: list[dict]) -> list[Transaction]:
     converted = (_to_contract(tx, block) for block in chain_blocks for tx in block.get("transactions") or [])
     return [tx for tx in converted if tx]
 
 
-def fetch_live_transactions(max_blocks: int = 4000, span_ms: int = SCENARIO_SPAN_MS + LEAD_IN_MS) -> list[Transaction]:
+def fetch_live_transactions(max_blocks: int = 4000, span_ms: int = SCENARIO_SPAN_MS + LEAD_IN_MS,
+                            base: str | None = None) -> list[Transaction]:
     """Lit du trafic réel Kaspa réparti sur les `span_ms` dernières millisecondes.
 
     Le réseau produit ~36 000 blocs par heure : tout télécharger serait trop lent pour
@@ -136,9 +256,9 @@ def fetch_live_transactions(max_blocks: int = 4000, span_ms: int = SCENARIO_SPAN
     dans le passé, pour un total de `max_blocks` blocs, téléchargées en parallèle.
 
     Lève `requests.RequestException` si l'API est injoignable (voir `build_demo_dataset`
-    pour le repli automatique).
+    pour le repli automatique). `base` choisit le réseau (mainnet par défaut).
     """
-    tip = int(_get("/info/virtual-chain-blue-score")["blueScore"])
+    tip = _chain_tip(base)
     tip -= tip % CHAIN_SLICE_BLOCKS  # l'API exige un blue score de départ multiple de la taille de tranche
     slices = max(2, max_blocks // CHAIN_SLICE_BLOCKS)
     span_blocks = span_ms // BLOCK_INTERVAL_MS
@@ -147,7 +267,7 @@ def fetch_live_transactions(max_blocks: int = 4000, span_ms: int = SCENARIO_SPAN
     starts = sorted({start - start % CHAIN_SLICE_BLOCKS for start in starts})
 
     with ThreadPoolExecutor(max_workers=PARALLEL_DOWNLOADS) as pool:
-        pages = list(pool.map(_fetch_chain_slice, starts))
+        pages = list(pool.map(partial(_fetch_chain_slice, base=base), starts))
     unique = {tx["tx_id"]: tx for page in pages for tx in page}
     return sorted(unique.values(), key=lambda tx: (tx["block_time_ms"], tx["tx_id"]))
 
@@ -344,24 +464,17 @@ def inject_sleeper_cell(txs: list[Transaction], seed: int = 42, ghost_count: int
 # 4. Point d'entrée du pipeline
 # --------------------------------------------------------------------------- #
 
-@contextmanager
-def _api(network: str):
-    """Pointe temporairement les appels HTTP vers l'API du réseau demandé."""
-    global API_BASE
-    if network not in NETWORKS:
+def _api_base(network: str) -> str:
+    """Adresse de l'API du réseau demandé. Passée explicitement à chaque appel : deux lectures
+    simultanées sur deux réseaux (capture mainnet et flux testnet) ne se marchent pas dessus."""
+    if network not in API_BASES:
         raise ValueError(f"réseau inconnu : {network} (attendu : {', '.join(NETWORKS)})")
-    previous = API_BASE
-    API_BASE = TESTNET_API_BASE if network == "testnet-10" else API_BASE
-    try:
-        yield
-    finally:
-        API_BASE = previous
+    return API_BASES[network]
 
 
 def fetch_testnet_transactions(max_blocks: int = TESTNET_MAX_BLOCKS) -> list[Transaction]:
     """Trafic réel du testnet-10, échantillonné comme celui du mainnet."""
-    with _api("testnet-10"):
-        return fetch_live_transactions(max_blocks=max_blocks)
+    return fetch_live_transactions(max_blocks=max_blocks, base=TESTNET_API_BASE)
 
 
 def save_testnet_snapshot(txs: list[Transaction]) -> None:
@@ -433,25 +546,47 @@ def build_demo_dataset(use_live: bool = True, seed: int = 42, network: str = "ma
     return txs
 
 
-def fetch_recent_transactions(network: str = "testnet-10", since_blue_score: int | None = None,
-                              window_blocks: int = 600) -> tuple[list[Transaction], int]:
-    """Transactions des derniers blocs de chaîne, pour la vue temps réel.
+def read_chain(network: str = "testnet-10", cursor: int | None = None,
+               backfill_blocks: int = LIVE_BACKFILL_BLOCKS) -> dict:
+    """Suite de la chaîne virtuelle depuis `cursor`, pour le temps réel.
 
-    Lit TOUS les blocs de chaîne depuis `since_blue_score` (ou les `window_blocks` derniers, soit
-    ~1 min) jusqu'à la pointe : contrairement à l'échantillonnage de la démo, rien n'est sauté.
-    Renvoie aussi le blue score de la pointe, à repasser à l'appel suivant.
+    Contrairement à l'échantillonnage de la démo, rien n'est sauté : toutes les pages sont lues, dans
+    l'ordre. Mais chacune ne l'est qu'UNE fois, quand elle est terminée et indexée par l'API (voir
+    `LIVE_SAFETY_BLOCKS`) : ~1 requête lourde toutes les 9 s, loin sous la limite de l'API publique.
+    Le prix est un retard : les blocs arrivent ici ~11 à 25 s après leur minage.
+
+    Renvoie `{"blocks", "transactions", "cursor", "tip"}`. `blocks` liste tous les blocs de chaîne,
+    y compris ceux sans transaction ; `cursor` est à repasser à l'appel suivant. Ne patiente jamais :
+    lève `RateLimited` (ou une autre `requests.RequestException`) et laisse le curseur intact.
     """
-    with _api(network):
-        tip = int(_get("/info/virtual-chain-blue-score")["blueScore"])
-        # L'API indexe les blocs avec ~10 s de retard : on relit une marge avant la pointe précédente,
-        # sinon les blocs pas encore indexés au tour d'avant seraient perdus (l'appelant dédoublonne).
-        resume = since_blue_score - RECENT_OVERLAP_BLOCKS if since_blue_score else 0
-        start = max(resume, tip - window_blocks)
-        start -= start % CHAIN_SLICE_BLOCKS  # l'API exige un départ multiple de la taille de tranche
-        with ThreadPoolExecutor(max_workers=PARALLEL_DOWNLOADS) as pool:
-            pages = list(pool.map(_fetch_chain_slice, range(start, tip + 1, CHAIN_SLICE_BLOCKS)))
-    unique = {tx["tx_id"]: tx for page in pages for tx in page}
-    return sorted(unique.values(), key=lambda tx: (tx["block_time_ms"], tx["tx_id"])), tip
+    base = _api_base(network)
+    tip = _chain_tip(base, patient=False)
+    readable_end = tip - LIVE_SAFETY_BLOCKS
+    readable_end -= readable_end % CHAIN_SLICE_BLOCKS
+    start = readable_end - backfill_blocks if cursor is None else max(cursor, readable_end - LIVE_MAX_CATCH_UP_BLOCKS)
+    start -= start % CHAIN_SLICE_BLOCKS
+    starts = range(start, readable_end, CHAIN_SLICE_BLOCKS)
+    with ThreadPoolExecutor(max_workers=PARALLEL_DOWNLOADS) as pool:
+        pages = list(pool.map(partial(_fetch_chain_page, base=base, patient=False), starts))
+    chain_blocks = sorted((block for page in pages for block in page), key=lambda b: int(b["timestamp"]))
+    return {
+        "blocks": [{"hash": block["hash"], "time_ms": int(block["timestamp"]), "daa_score": int(block["daa_score"]),
+                    "blue_score": int(block["blue_score"]), "tx_count": len(block.get("transactions") or [])}
+                   for block in chain_blocks],
+        "transactions": sorted(_page_transactions(chain_blocks), key=lambda tx: (tx["block_time_ms"], tx["tx_id"])),
+        "cursor": readable_end if starts else (start if cursor is None else cursor),
+        "tip": tip,
+    }
+
+
+def fetch_recent_transactions(network: str = "testnet-10", since_blue_score: int | None = None,
+                              window_blocks: int = LIVE_BACKFILL_BLOCKS) -> tuple[list[Transaction], int]:
+    """Nouvelles transactions depuis `since_blue_score`, et le curseur à repasser à l'appel suivant.
+
+    Raccourci de `read_chain` pour qui n'a besoin que des transactions (vue temps réel de `app.py`).
+    """
+    chain = read_chain(network, since_blue_score, window_blocks)
+    return chain["transactions"], chain["cursor"]
 
 
 def capture_testnet(scenario: dict[str, list[str]], background_blocks: int = 1500,
@@ -466,16 +601,16 @@ def capture_testnet(scenario: dict[str, list[str]], background_blocks: int = 150
     En production, la capture serait continue ; ici, on cible les instants du scénario pour que
     la démo reste légère. L'étiquette sert uniquement de vérité terrain : le moteur ne la lit jamais.
     """
-    with _api("testnet-10"):
-        background = fetch_live_transactions(max_blocks=background_blocks)
-        labels = {tx_id: label for label, ids in scenario.items() for tx_id in ids}
-        starts: set[int] = set()
-        for tx_id in labels:
-            accepted = int(_get(f"/transactions/{tx_id}", inputs="false", outputs="false")["accepting_block_blue_score"])
-            start = accepted - accepted % CHAIN_SLICE_BLOCKS
-            starts.update((start, start + CHAIN_SLICE_BLOCKS))  # la tranche suivante, au cas où
-        with ThreadPoolExecutor(max_workers=PARALLEL_DOWNLOADS) as pool:
-            pages = list(pool.map(_fetch_chain_slice, sorted(starts)))
+    base = TESTNET_API_BASE
+    background = fetch_live_transactions(max_blocks=background_blocks, base=base)
+    labels = {tx_id: label for label, ids in scenario.items() for tx_id in ids}
+    starts: set[int] = set()
+    for tx_id in labels:
+        accepted = int(_get(f"/transactions/{tx_id}", base=base, inputs="false", outputs="false")["accepting_block_blue_score"])
+        start = accepted - accepted % CHAIN_SLICE_BLOCKS
+        starts.update((start, start + CHAIN_SLICE_BLOCKS))  # la tranche suivante, au cas où
+    with ThreadPoolExecutor(max_workers=PARALLEL_DOWNLOADS) as pool:
+        pages = list(pool.map(partial(_fetch_chain_slice, base=base), sorted(starts)))
 
     unique = {tx["tx_id"]: tx for tx in background}
     unique.update({tx["tx_id"]: tx for page in pages for tx in page})

@@ -15,6 +15,7 @@ export const api = {
   capture: (network, live) => post('/lab/capture', { network, live }),
   inject: (attack) => post('/lab/inject', attack),
   node: (address, step) => request(`/lab/node?step=${step}&address=${encodeURIComponent(address)}`),
-  livePoll: (network) => request(`/live/poll?network=${network}`),
+  livePoll: (network, after) => request(`/live/poll?network=${network}${after == null ? '' : `&after=${after}`}`),
   liveSimulate: (network) => post(`/live/simulate?network=${network}`),
+  liveCell: (network, source, asOf) => request(`/live/cell?network=${network}&as_of=${asOf}&source=${encodeURIComponent(source)}`),
 }
