@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import { COLORS, STATUS_LABELS, ROLE_LABELS, statusColor, formatKas, formatDuration, formatClock } from '../theme.js'
 
 /* Panneau latéral droit : fiche technique d'une adresse et rapport du copilote. */
@@ -61,6 +62,43 @@ export function Markdown({ text }) {
   return <div className="space-y-1 text-[#c7ccd4]">{blocks}</div>
 }
 
+// Pont local vers Claude Code (scripts/claude_bridge.py) : lancé sur la machine du présentateur.
+const CLAUDE_BRIDGE = 'http://127.0.0.1:8787'
+
+function AskClaude({ cluster }) {
+  const [state, setState] = useState({ status: 'idle', text: '' })
+  useEffect(() => setState({ status: 'idle', text: '' }), [cluster])
+  async function ask() {
+    setState({ status: 'loading', text: '' })
+    try {
+      const response = await fetch(`${CLAUDE_BRIDGE}/ask`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cluster }),
+      })
+      const body = await response.json()
+      if (!response.ok) throw new Error(body.error || `Erreur ${response.status}`)
+      setState({ status: 'done', text: body.text })
+    } catch (error) {
+      const offline = error instanceof TypeError  // pont injoignable
+      setState({ status: 'error', text: offline ? 'Claude Code non connecté sur cette machine.' : error.message })
+    }
+  }
+  return (
+    <div className="mt-3">
+      <button onClick={ask} disabled={state.status === 'loading'}
+        className="w-full rounded-md border border-[#d97757]/60 px-3 py-2 text-sm text-[#d97757] hover:bg-[#d97757]/10 disabled:opacity-50">
+        {state.status === 'loading' ? 'Claude analyse l\'alerte…' : 'Demander à Claude'}
+      </button>
+      {state.status === 'done' && (
+        <div className="mt-2 rounded-md border border-[#d97757]/40 bg-ink/60 p-3">
+          <div className="mb-1 text-[11px] uppercase tracking-wide text-muted">Synthèse de Claude (à partir des métriques)</div>
+          <Markdown text={state.text} />
+        </div>
+      )}
+      {state.status === 'error' && <div className="mt-2 text-xs text-muted">{state.text}</div>}
+    </div>
+  )
+}
+
 export default function NodeDrawer({ detail, loading, onClose }) {
   if (!detail && !loading) return null
   const cluster = detail?.cluster
@@ -110,6 +148,7 @@ export default function NodeDrawer({ detail, loading, onClose }) {
           ) : (
             <div className="mt-1 text-xs text-muted">Adresse sans alerte : aucun rapport. Le copilote n'explique que les cellules signalées par le moteur.</div>
           )}
+          {detail.cluster && <AskClaude cluster={detail.cluster} />}
           {detail.sar && (
             <button
               onClick={() => {
